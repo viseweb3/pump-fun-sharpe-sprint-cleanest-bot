@@ -25,13 +25,16 @@ the replay uses market data, never real funds.
 
 ## Strategy
 
-- **Entry:** curve holding 15–85 real SOL, price within 10% of its 2500-slot
-  high, net SOL inflow positive over the last 300 slots.
-- **Sizing:** 0.20 SOL first buy, one 0.20 SOL add into strength once up 15%
-  (max 0.40 SOL per coin, max 5 rider positions, max 2.5 SOL exposed).
-- **Exits:** −10% stop-loss, 15% trailing stop armed at +10%, big-sell and
-  creator-sell exits, 5000-slot time limit, stale exit. No take-profit — the
-  edge is in letting runners migrate.
+- **Entry:** curve holding 25–85 real SOL, price within 10% of its 2500-slot
+  high, net SOL inflow positive over the last 300 slots, buying dispersed
+  across ≥ 8 wallets with no wallet over 50% of buy SOL.
+- **Sizing:** 0.15 SOL first buy, up to two 0.15 SOL adds into strength once up
+  15% per step (max 0.45 SOL per coin, max 5 rider positions, max 2.5 SOL exposed).
+- **Exits:** −8% stop-loss, 15% trailing stop armed at +10%, breakeven guard
+  (up 4% then back to cost → out), big-sell and creator-sell exits, 3000-slot
+  time limit, stale exit. No take-profit — the edge is in letting runners migrate.
+- **Governor:** when the current hour is down 0.20 SOL from its start, no new
+  positions open until the next hour.
 - **Guardrails:** pacing probes of 0.012 SOL keep the run above 20 distinct
   mints with round trips ≥ 0.01 SOL; max drawdown is guarded by the small
   stakes and the stops.

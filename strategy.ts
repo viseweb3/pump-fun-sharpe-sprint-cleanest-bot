@@ -25,6 +25,14 @@
 //   * One add is allowed, into strength only (up 15% from the last buy, flow
 //     still positive): it concentrates size in the coins that are actually
 //     running, and the trailing stop guards the whole position.
+//   * Two guards keep the equity curve smooth, which is what hourly Sharpe
+//     actually scores: a breakeven guard (once a position was up 4%, it exits
+//     if it falls back to cost, so most trades scratch instead of bleeding)
+//     and an hourly loss governor (when the current block-time hour is down
+//     0.20 SOL from its start, no new positions open until the next hour).
+//     Entries also demand dispersed ownership — at least 8 distinct buyers in
+//     the last 600 slots and no single wallet over half the buy SOL — because
+//     a single whale can gap a position past every stop in one slot.
 //   * The guardrails need round trips of >= 0.01 SOL on >= 20 distinct mints, so
 //     a pacing probe opens tiny 0.012 SOL round trips on liquid curves whenever
 //     the bot's own fills or coins lag the pace for a 6-hour window. Probes are
@@ -43,7 +51,11 @@ export interface Params {
   /** Net SOL flow window (slots) and what it must show. */
   flowWindow: number;
   minFlowSol: number;
-  /** SOL to put into one position in total (first buy + one add). */
+  /** Dispersion: distinct buyers and largest buyer share over buyerWindow slots. */
+  buyerWindow: number;
+  minBuyers: number;
+  maxBuyerShare: number;
+  /** SOL to put into one position in total (first buy + adds). */
   stakeSol: number;
   /** First buy of a position (SOL). */
   initialSol: number;
@@ -51,6 +63,8 @@ export interface Params {
   addSol: number;
   /** Add only once the price is this much above the last buy's decision price. */
   addStep: number;
+  /** Most adds per position. */
+  maxAdds: number;
   /** Smallest buy worth sending. */
   minBuySol: number;
   /** Slippage on buys (bps); sells always go out at 10000. */
@@ -60,6 +74,15 @@ export interface Params {
   trail: number;
   /** Trailing stop arms once value reached cost * (1 + trailArm). */
   trailArm: number;
+  /** Breakeven guard: once value reached cost * (1 + breakevenUp), exit if it
+      falls back to cost * breakevenLevel — most trades scratch instead of
+      bleeding, and only runners keep size. */
+  breakevenUp: number;
+  breakevenLevel: number;
+  /** Hourly loss governor (SOL of equity): when the current block-time hour
+      is down more than this from its start, stop opening new positions until
+      the next hour. Caps the left tail of hourly returns. */
+  govLossSol: number;
   /** Exit on any single recorded sell of at least this many SOL. */
   bigSellSol: number;
   /** Exit after this many slots held. */
@@ -85,21 +108,28 @@ export interface Params {
 export const DEFAULT_PARAMS: Params = {
   highWindow: 2500,
   nearHigh: 0.9,
-  minRqSol: 15,
+  minRqSol: 25,
   maxRqSol: 85,
   flowWindow: 300,
   minFlowSol: 0,
-  stakeSol: 0.4,
-  initialSol: 0.2,
-  addSol: 0.2,
+  buyerWindow: 600,
+  minBuyers: 8,
+  maxBuyerShare: 0.5,
+  stakeSol: 0.45,
+  initialSol: 0.15,
+  addSol: 0.15,
   addStep: 0.15,
+  maxAdds: 2,
   minBuySol: 0.01,
   buySlipBps: 2000,
-  stopLoss: 0.1,
+  stopLoss: 0.08,
   trail: 0.15,
   trailArm: 0.1,
+  breakevenUp: 0.04,
+  breakevenLevel: 1.005,
+  govLossSol: 0.2,
   bigSellSol: 1.5,
-  maxHold: 5000,
+  maxHold: 3000,
   staleSlots: 600,
   cooldown: 300,
   maxEntries: 2,
@@ -159,6 +189,9 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
   let firstTime: number | null = null;
   let lastTime: number | null = null;
   let batchesSeen = 0;
+  /** Hourly loss governor state (block-time hours). */
+  let curHour: number | null = null;
+  let hourStartEquity = 0;
   const keep = p.highWindow + 100;
 
   const tapeOf = (mint: Pubkey): Tape => {
@@ -170,7 +203,9 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
     return t;
   };
 
-  /** Rider signal: a big curve near its recent high with net buying behind it. */
+  /** Rider signal: a big curve near its recent high with net buying behind it
+      from a dispersed crowd — no single wallet may dominate the buying, or
+      one dump can gap the position past every stop. */
   const entrySignal = (t: Tape, now: number, rqSol: number): boolean => {
     if (rqSol < p.minRqSol || rqSol >= p.maxRqSol) return false;
     const from = now - p.highWindow;
@@ -183,6 +218,18 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
     }
     if (high <= 0 || last < high * p.nearHigh) return false;
     if (flow(t, now, p.flowWindow) <= p.minFlowSol) return false;
+    const bfrom = now - p.buyerWindow;
+    let buySol = 0;
+    const byUser = new Map<string, number>();
+    for (const tr of t.trades) {
+      if (tr.slot <= bfrom || !tr.buy) continue;
+      buySol += tr.sol;
+      byUser.set(tr.user, (byUser.get(tr.user) ?? 0) + tr.sol);
+    }
+    if (byUser.size < p.minBuyers) return false;
+    let top = 0;
+    for (const v of byUser.values()) if (v > top) top = v;
+    if (buySol <= 0 || top > p.maxBuyerShare * buySol) return false;
     return true;
   };
 
@@ -303,6 +350,9 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         let exit = h.exiting;
         if (!exit && value <= cost * (1 - p.stopLoss)) exit = true;
         if (!exit && h.peakValue >= cost * (1 + p.trailArm) && value <= h.peakValue * (1 - p.trail)) exit = true;
+        // Breakeven guard: once the position was up, never let it bleed back
+        // below cost — it scratches instead, and only runners keep size.
+        if (!exit && h.peakValue >= cost * (1 + p.breakevenUp) && value <= cost * p.breakevenLevel) exit = true;
         if (!exit && bigSell.has(mint)) exit = true;
         if (!exit && t.devSold) exit = true;
         if (!exit && now - h.opened > p.maxHold) exit = true;
@@ -327,7 +377,22 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         orders.push({ side: 'sell', mint, token_amount: pos.token_amount, max_slippage_bps: BPS });
       }
 
-      // Then entries and the single add into strength.
+      // Hourly loss governor: when this block-time hour is down more than
+      // govLossSol from its start, stop opening new positions until next hour.
+      let equity = Number(state.cash) / LAMPORTS;
+      for (const [mint, pos] of state.positions) equity += closeValue(mint, pos.token_amount);
+      let govPaused = false;
+      if (lastTime !== null) {
+        const hour = Math.floor(lastTime / 3600);
+        if (curHour === null || hour !== curHour) {
+          curHour = hour;
+          hourStartEquity = equity;
+        } else {
+          govPaused = equity < hourStartEquity - p.govLossSol;
+        }
+      }
+
+      // Then entries and adds into strength.
       let free = Number(state.freeCashLamports()) / LAMPORTS;
       let slotsLeft = state.hello.caps.max_open_positions - state.committedPositionCount();
       let mainLeft = p.maxMain - held.size;
@@ -346,6 +411,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         const rqSol = Number(curve.real_quote_reserves) / LAMPORTS;
         let want: number;
         if (h === undefined) {
+          if (govPaused) continue;
           if (slotsLeft <= 0 || mainLeft <= 0) continue;
           if (t.entries >= p.maxEntries || now - t.lastExit < p.cooldown) continue;
           if (!entrySignal(t, now, rqSol)) continue;
