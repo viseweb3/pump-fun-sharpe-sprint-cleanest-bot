@@ -206,7 +206,6 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
     if (age < p.minAge || age > p.maxAge) return false;
     if (rqSol < p.minRqSol) return false;
     if (t.devBuy > p.maxDevBuySol) return false;
-    if (t.devSold) return false;
     if (t.trades.length < 3) return false;
     const first = t.trades[0]!.price;
     let last = 0;
